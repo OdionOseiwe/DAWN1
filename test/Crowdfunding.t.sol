@@ -11,6 +11,10 @@ contract RejectingContributor {
         cf.contribute{value: msg.value}(campaignId);
     }
 
+    function claimRefund(Crowdfunding cf, uint256 campaignId) external {
+        cf.claimRefund(campaignId);
+    }
+
     receive() external payable {
         revert("no ETH accepted");
     }
@@ -47,11 +51,16 @@ contract CrowdfundingReviewFixesTest is Test {
 
     /// One recipient rejects ETH, but the batch still refunds everyone else.
     function test_refundSlice_isolatesFailedRefund() public {
-        crowdfunding.refundSlice(campaignId, 0, 3);
+        // expect the contract to record the rejecter's failed refund
+        vm.expectEmit(true, true, false, true);
+        emit Crowdfunding.RefundFailed(campaignId, address(rejecter), 1 ether);
+
+        crowdfunding.refundSlice(campaignId, 0, 3); // does not revert
 
         assertEq(alice.balance, 1 ether);
         assertEq(bob.balance, 1 ether);
-        assertEq(crowdfunding.contributionOf(campaignId, address(rejecter)), 1 ether);
+        assertEq(address(rejecter).balance, 0); // rejecter received nothing
+        assertEq(crowdfunding.contributionOf(campaignId, address(rejecter)), 1 ether); // still owed
     }
 
     /// Creator cannot withdraw after the deadline when the goal is unmet.
@@ -61,5 +70,13 @@ contract CrowdfundingReviewFixesTest is Test {
         crowdfunding.withdraw(campaignId);
 
         assertEq(address(crowdfunding).balance, 3 ether);
+    }
+
+    function test_claimRefund() public {
+        vm.prank(alice);
+        crowdfunding.claimRefund(campaignId);
+        assertEq(alice.balance, 1 ether);
+        assertEq(crowdfunding.contributionOf(campaignId, alice), 0);
+
     }
 }
