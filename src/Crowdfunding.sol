@@ -24,6 +24,8 @@ contract Crowdfunding is ReentrancyGuard {
     error TransferFailed();
     error NothingToRefund();
     error InvalidRange();
+    error GoalNotMet();
+    error InvalidRecipient();
 
     event CampaignCreated(
         uint256 indexed campaignId,
@@ -42,6 +44,13 @@ contract Crowdfunding is ReentrancyGuard {
         uint256 amount
     );
     event Refunded(
+        uint256 indexed campaignId,
+        address indexed contributor,
+        uint256 amount
+    );
+    /// @notice Emitted when a batch refund to one contributor fails.
+    /// Their balance is restored so they can still claim it later.
+    event RefundFailed(
         uint256 indexed campaignId,
         address indexed contributor,
         uint256 amount
@@ -81,7 +90,7 @@ contract Crowdfunding is ReentrancyGuard {
         uint256 campaignId
     ) external payable validCampaign(campaignId) {
         Campaign storage c = campaigns[campaignId];
-        if (block.timestamp >= c.deadline) {
+        if (block.timestamp >= c.deadline || c.withdrawn) {
             revert CampaignEnded();
         }
         if (msg.value == 0) {
@@ -100,6 +109,19 @@ contract Crowdfunding is ReentrancyGuard {
 
 
     function claimRefund(uint256 campaignId) external nonReentrant validCampaign(campaignId) {
+        _claimRefund(campaignId, payable(msg.sender));
+    }
+
+    /// @notice Lets a contributor whose address cannot receive ETH
+    /// (e.g. a contract without receive()) send their refund elsewhere.
+    function claimRefundTo(uint256 campaignId, address payable to) external nonReentrant validCampaign(campaignId) {
+        if (to == address(0)) {
+            revert InvalidRecipient();
+        }
+        _claimRefund(campaignId, to);
+    }
+
+    function _claimRefund(uint256 campaignId, address payable to) private {
         Campaign storage c = campaigns[campaignId];
         if(block.timestamp < c.deadline || c.totalRaised >= c.goal || c.withdrawn) {
             revert RefundsNotAvailable();
@@ -110,7 +132,7 @@ contract Crowdfunding is ReentrancyGuard {
         }
         c.contributions[msg.sender] = 0;
         emit Refunded(campaignId, msg.sender, amount);
-        (bool ok,) = payable(msg.sender).call{value:amount}("");
+        (bool ok,) = to.call{value:amount}("");
         if(!ok) {
             revert TransferFailed();
         }
@@ -131,11 +153,16 @@ contract Crowdfunding is ReentrancyGuard {
             if(amount == 0) {
                 continue;
             }
+            // Effects before interaction (also guarded by nonReentrant)
             c.contributions[account] = 0;
-            emit Refunded(campaignId, account, amount);
             (bool ok,) = payable(account).call{value:amount}("");
-            if(!ok) {
-                revert TransferFailed();
+            if (ok) {
+                emit Refunded(campaignId, account, amount);
+            } else {
+                // Failure isolation: restore this contributor's balance and
+                // move on, so one rejecting recipient cannot block the batch.
+                c.contributions[account] = amount;
+                emit RefundFailed(campaignId, account, amount);
             }
         }
     }
@@ -150,11 +177,11 @@ contract Crowdfunding is ReentrancyGuard {
             revert AlreadyWithdrawn();
         }
 
-        bool deadlineReached = block.timestamp >= c.deadline;
-        bool goalMet = c.totalRaised >= c.goal;
-
-        if (!deadlineReached && !goalMet) {
-            revert CannotWithdrawYet();
+        // The creator can only take funds if the target was reached.
+        // If the deadline passes with the goal unmet, the money belongs
+        // to contributors and can only leave through refunds.
+        if (c.totalRaised < c.goal) {
+            revert GoalNotMet();
         }
 
         uint256 amount = c.totalRaised;

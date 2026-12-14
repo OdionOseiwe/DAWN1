@@ -4,37 +4,62 @@ pragma solidity ^0.8.24;
 import {Test, console} from "forge-std/Test.sol";
 import {Crowdfunding} from "../src/Crowdfunding.sol";
 
-contract CrowdfundingRefundGasTest is Test {
+
+/// A contributor contract that rejects any incoming ETH.
+contract RejectingContributor {
+    function contribute(Crowdfunding cf, uint256 campaignId) external payable {
+        cf.contribute{value: msg.value}(campaignId);
+    }
+
+    receive() external payable {
+        revert("no ETH accepted");
+    }
+}
+
+contract CrowdfundingReviewFixesTest is Test {
     Crowdfunding internal crowdfunding;
+    RejectingContributor internal rejecter;
     address internal creator = makeAddr("creator");
+    address internal alice = makeAddr("alice");
+    address internal bob = makeAddr("bob");
     uint256 internal campaignId;
 
     function setUp() public {
         crowdfunding = new Crowdfunding();
+        rejecter = new RejectingContributor();
 
         vm.prank(creator);
         campaignId = crowdfunding.createCampaign(100 ether, 3 days);
 
-        // Create 20 contributors so we can compare two slices of 10
-        for (uint256 i = 0; i < 20; i++) {
-            address contributor = address(uint160(0x1000 + i));
-            vm.deal(contributor, 1 ether);
-            vm.prank(contributor);
-            crowdfunding.contribute{value: 1 ether}(campaignId);
-        }
+        // alice, rejecter, bob each contribute 1 ETH (goal of 100 ETH is not met)
+        vm.deal(alice, 1 ether);
+        vm.prank(alice);
+        crowdfunding.contribute{value: 1 ether}(campaignId);
 
-        // Move past deadline with goal unmet (20 ETH raised < 100 ETH goal)
+        rejecter.contribute{value: 1 ether}(crowdfunding, campaignId);
+
+        vm.deal(bob, 1 ether);
+        vm.prank(bob);
+        crowdfunding.contribute{value: 1 ether}(campaignId);
+
         vm.warp(block.timestamp + 3 days + 1);
     }
 
-    function test_refundSlice() public {
-        crowdfunding.refundSlice(campaignId, 0,10);
+    /// One recipient rejects ETH, but the batch still refunds everyone else.
+    function test_refundSlice_isolatesFailedRefund() public {
+        crowdfunding.refundSlice(campaignId, 0, 3);
+
+        assertEq(alice.balance, 1 ether);
+        assertEq(bob.balance, 1 ether);
+        assertEq(crowdfunding.contributionOf(campaignId, address(rejecter)), 1 ether);
     }
-    function test_refundClaim() public {
-        for(uint256 i = 10 ; i < 20; i++){
-            address contributor = address(uint160(0x1000 + i));
-            vm.prank(contributor);
-            crowdfunding.claimRefund(campaignId);
-        }
+
+    /// Creator cannot withdraw after the deadline when the goal is unmet.
+    function test_withdraw_revertsWhenGoalUnmet() public {
+        vm.prank(creator);
+        vm.expectRevert(Crowdfunding.GoalNotMet.selector);
+        crowdfunding.withdraw(campaignId);
+
+        assertEq(address(crowdfunding).balance, 3 ether);
     }
 }
