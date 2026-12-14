@@ -109,19 +109,7 @@ contract Crowdfunding is ReentrancyGuard {
 
 
     function claimRefund(uint256 campaignId) external nonReentrant validCampaign(campaignId) {
-        _claimRefund(campaignId, payable(msg.sender));
-    }
 
-    /// @notice Lets a contributor whose address cannot receive ETH
-    /// (e.g. a contract without receive()) send their refund elsewhere.
-    function claimRefundTo(uint256 campaignId, address payable to) external nonReentrant validCampaign(campaignId) {
-        if (to == address(0)) {
-            revert InvalidRecipient();
-        }
-        _claimRefund(campaignId, to);
-    }
-
-    function _claimRefund(uint256 campaignId, address payable to) private {
         Campaign storage c = campaigns[campaignId];
         if(block.timestamp < c.deadline || c.totalRaised >= c.goal || c.withdrawn) {
             revert RefundsNotAvailable();
@@ -132,7 +120,7 @@ contract Crowdfunding is ReentrancyGuard {
         }
         c.contributions[msg.sender] = 0;
         emit Refunded(campaignId, msg.sender, amount);
-        (bool ok,) = to.call{value:amount}("");
+        (bool ok,) = payable(msg.sender).call{value:amount}("");
         if(!ok) {
             revert TransferFailed();
         }
@@ -153,14 +141,11 @@ contract Crowdfunding is ReentrancyGuard {
             if(amount == 0) {
                 continue;
             }
-            // Effects before interaction (also guarded by nonReentrant)
             c.contributions[account] = 0;
             (bool ok,) = payable(account).call{value:amount}("");
             if (ok) {
                 emit Refunded(campaignId, account, amount);
             } else {
-                // Failure isolation: restore this contributor's balance and
-                // move on, so one rejecting recipient cannot block the batch.
                 c.contributions[account] = amount;
                 emit RefundFailed(campaignId, account, amount);
             }
@@ -180,6 +165,9 @@ contract Crowdfunding is ReentrancyGuard {
         // The creator can only take funds if the target was reached.
         // If the deadline passes with the goal unmet, the money belongs
         // to contributors and can only leave through refunds.
+        if(block.timestamp < c.deadline){
+            revert CannotWithdrawYet();
+        }
         if (c.totalRaised < c.goal) {
             revert GoalNotMet();
         }

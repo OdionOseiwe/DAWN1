@@ -28,6 +28,10 @@ contract CrowdfundingReviewFixesTest is Test {
     address internal bob = makeAddr("bob");
     uint256 internal campaignId;
 
+    // second campaign with many contributors, for batching/gas tests
+    uint256 internal batchId;
+    uint256 internal constant CONTRIBUTORS = 100;
+
     function setUp() public {
         crowdfunding = new Crowdfunding();
         rejecter = new RejectingContributor();
@@ -46,12 +50,29 @@ contract CrowdfundingReviewFixesTest is Test {
         vm.prank(bob);
         crowdfunding.contribute{value: 1 ether}(campaignId);
 
+        vm.prank(creator);
+        batchId = crowdfunding.createCampaign(200 ether, 3 days);
+        for (uint256 i = 1; i <= CONTRIBUTORS; i++) {
+            hoax(user(i), 1 ether);
+            crowdfunding.contribute{value: 1 ether}(batchId);
+        }
+
         vm.warp(block.timestamp + 3 days + 1);
     }
 
-    /// One recipient rejects ETH, but the batch still refunds everyone else.
+    function user(uint256 i) internal pure returns (address) {
+        return address(uint160(i + 1000));
+    }
+
+    function test_withdraw_revertsWhenGoalUnmet() public {
+        vm.prank(creator);
+        vm.expectRevert(Crowdfunding.GoalNotMet.selector);
+        crowdfunding.withdraw(campaignId);
+
+        assertEq(address(crowdfunding).balance, 103 ether);
+    }
+
     function test_refundSlice_isolatesFailedRefund() public {
-        // expect the contract to record the rejecter's failed refund
         vm.expectEmit(true, true, false, true);
         emit Crowdfunding.RefundFailed(campaignId, address(rejecter), 1 ether);
 
@@ -63,14 +84,6 @@ contract CrowdfundingReviewFixesTest is Test {
         assertEq(crowdfunding.contributionOf(campaignId, address(rejecter)), 1 ether); // still owed
     }
 
-    /// Creator cannot withdraw after the deadline when the goal is unmet.
-    function test_withdraw_revertsWhenGoalUnmet() public {
-        vm.prank(creator);
-        vm.expectRevert(Crowdfunding.GoalNotMet.selector);
-        crowdfunding.withdraw(campaignId);
-
-        assertEq(address(crowdfunding).balance, 3 ether);
-    }
 
     function test_claimRefund() public {
         vm.prank(alice);
@@ -78,5 +91,24 @@ contract CrowdfundingReviewFixesTest is Test {
         assertEq(alice.balance, 1 ether);
         assertEq(crowdfunding.contributionOf(campaignId, alice), 0);
 
+    }
+
+    function test_individualVsBatchedRefunds() public {
+        uint256 gasStart = gasleft();
+        for (uint256 i = 1; i <= 50; i++) {
+            vm.prank(user(i));
+            crowdfunding.claimRefund(batchId);
+        }
+        console.log("50 individual claims:", gasStart - gasleft());
+
+        gasStart = gasleft();
+        crowdfunding.refundSlice(batchId, 50, 100);
+        console.log("50 batched refunds:", gasStart - gasleft());
+        for (uint256 i = 1; i <= 100; i++) {
+            assertEq(user(i).balance, 1 ether);
+            assertEq(crowdfunding.contributionOf(batchId, user(i)), 0);
+        }
+
+        assertEq(address(crowdfunding).balance, 3 ether);
     }
 }
